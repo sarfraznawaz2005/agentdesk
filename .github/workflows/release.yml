@@ -61,6 +61,30 @@ jobs:
       actions: read
       contents: read
     steps:
+      - name: Refuse to re-release a tag that is already published
+        # Guards against exactly the incident that made cleanup-failed-release
+        # dangerous: dispatching this workflow a second time for a tag that
+        # already has a real, published release (e.g. a re-run started before
+        # noticing the first one had already gone out) used to let a LATER
+        # failure's cleanup step delete the good release out from under users.
+        # Cleanup is now draft-only regardless (see cleanup-failed-release),
+        # but refusing here is cheaper — it fails in seconds, before any
+        # platform build spends real minutes on a release that cannot ship.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # gh api's own -q/--jq has no --arg — pipe into a real jq instead
+          # (same idiom the release-notes step above already uses).
+          published=$(gh api "repos/$REPO/releases" --paginate \
+            | jq -r --arg tag "$TAG" 'first(.[] | select(.tag_name == $tag and .draft == false)) // empty')
+          if [ -n "$published" ]; then
+            echo "::error::$TAG is already published: $(printf '%s' "$published" | jq -r '.html_url'). Bump the version and release that instead — re-releasing the same tag is refused."
+            exit 1
+          fi
+
       - name: Require a successful CI run for this source commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -562,17 +586,39 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # A draft release never has a real git tag in THIS repo —
-          # softprops/action-gh-release only creates one on publish, which is
-          # exactly the step that never ran if this job is running. So there is
-          # no --cleanup-tag needed here; deleting the draft is the whole job.
-          # The provenance tag release.ps1 pushed to the PRIVATE source repo is
-          # release.ps1's own responsibility to remove on this same failure —
-          # this job's PAT is read-only there.
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release delete "$TAG" --repo "$REPO" --yes
-            echo "Deleted the draft release $TAG."
+          # `gh release view/delete "$TAG"` resolves by tag NAME, which is
+          # ambiguous the moment a real (published) release for this tag
+          # already exists alongside a stray draft from THIS run — GitHub's
+          # tag-based lookup matches the real, tagged release first, so that
+          # shorthand deleted an already-published v3.3.8 out from under users
+          # the one time a release got re-dispatched for a tag that had
+          # already shipped. List by tag_name explicitly instead, and only
+          # ever touch entries that are still drafts — a published release is
+          # never a candidate here, full stop, regardless of what TAG matches.
+          #
+          # A draft never carries the real git tag ref (softprops only creates
+          # that on publish), so no --cleanup-tag is needed for the drafts this
+          # deletes. If a PUBLISHED release for TAG exists, its tag stays
+          # exactly as it should — this job does not touch it.
+          # Same reason as the guard job's own check: gh api's -q has no --arg,
+          # so pipe into a real jq instead.
+          mapfile -t ids < <(gh api "repos/$REPO/releases" --paginate \
+            | jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag and .draft == true) | .id')
+
+          if [ "${#ids[@]}" -eq 0 ]; then
+            echo "No draft release(s) for $TAG — guard likely failed before create-release ran, or none were left behind."
           else
-            echo "No draft release $TAG existed — guard likely failed before create-release ran."
+            failed=0
+            for id in "${ids[@]}"; do
+              if gh api -X DELETE "repos/$REPO/releases/$id" >/dev/null 2>&1; then
+                echo "Deleted draft release $id for $TAG."
+              else
+                failed=$((failed + 1))
+                echo "::warning::Could not delete draft release $id for $TAG (GitHub API error) — it has no assets/real tag, so it's harmless clutter; delete it by hand later if it bothers you."
+              fi
+            done
+            if [ "$failed" -gt 0 ]; then
+              echo "::notice::$failed draft(s) for $TAG could not be deleted right now (transient GitHub error) — safe to leave, or retry later."
+            fi
           fi
-          echo "::notice::Release $TAG failed and was rolled back on the public side — no draft left behind. Fix the cause and re-run release.bat with the same version."
+          echo "::notice::Release $TAG failed — any of its OWN draft(s) were rolled back on the public side. A previously published release for this tag, if any, was left untouched. Fix the cause and re-run release.bat with the same version."
