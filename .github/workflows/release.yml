@@ -252,14 +252,6 @@ jobs:
       - name: Build app
         run: bun scripts/electrobun-retry.ts build --env=stable
 
-      - name: Embed icon into installer exe
-        shell: pwsh
-        run: |
-          $rcedit = "node_modules\rcedit\bin\rcedit-x64.exe"
-          & $rcedit "build\stable-win-x64\AgentDesk-Setup.exe" --set-icon "assets\icon.ico"
-          if ($LASTEXITCODE -ne 0) { Write-Error "rcedit failed on AgentDesk-Setup.exe"; exit 1 }
-          Write-Host "Icon embedded into AgentDesk-Setup.exe"
-
       # Strip Electrobun's unused updater binaries (bspatch.exe + zig-zstd.exe) from the
       # canonical Setup payload. AgentDesk's Windows updater is full-zip based and never
       # invokes the native bsdiff/zstd path, so both are dead weight (bspatch also trips
@@ -342,10 +334,23 @@ jobs:
         run: |
           $dir = "build/stable-win-x64"
 
+          # The Setup.exe in this zip is NOT the one Electrobun 2 just built: it is the
+          # Electrobun 1.x self-extractor, vendored in packaging/windows. Every installed
+          # 1.x AgentDesk downloads this zip, runs `AgentDesk-Setup.exe /S` and relaunches;
+          # the 1.x extractor ignores /S, but Electrobun 2's Setup rejects unknown flags and
+          # exits at once without installing — which stranded every existing user on the old
+          # version. It extracts the same payload layout, and the 2.x app creates its own
+          # update/uninstall metadata on first launch. Keep this until no 1.x installs remain.
+          $vendoredSetup = "packaging/windows/AgentDesk-Setup.exe"
+          $expectedHash  = "D18EA34283040FC5B0B951AD1F84CA98855A9C7314498653E78AA600185F47E7"
+          if ((Get-FileHash $vendoredSetup -Algorithm SHA256).Hash -ne $expectedHash) {
+            Write-Error "$vendoredSetup does not match the expected 1.x self-extractor hash"; exit 1
+          }
+
           # Build single-zip installer for user distribution
           $staging = "$dir/.installer-staging"
           New-Item -ItemType Directory -Force -Path "$staging/.installer" | Out-Null
-          Copy-Item "$dir/AgentDesk-Setup.exe"           "$staging/AgentDesk-Setup.exe"
+          Copy-Item $vendoredSetup                       "$staging/AgentDesk-Setup.exe"
           Copy-Item "$dir/AgentDesk-Setup.metadata.json" "$staging/.installer/AgentDesk-Setup.metadata.json"
           Copy-Item "$dir/AgentDesk-Setup.tar.zst"       "$staging/.installer/AgentDesk-Setup.tar.zst"
           Compress-Archive -Path "$staging/*" -DestinationPath "$dir/AgentDesk-win-x64-Setup.zip" -Force
