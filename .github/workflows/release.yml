@@ -362,8 +362,20 @@ jobs:
           $tag     = "${{ needs.create-release.outputs.tag }}"
           $semver  = $tag -replace '^v', ''
           $meta    = Get-Content "$dir/AgentDesk-Setup.metadata.json" | ConvertFrom-Json
-          $meta | Add-Member -NotePropertyName 'version' -NotePropertyValue $semver -Force
-          $meta | ConvertTo-Json -Compress | Set-Content "$dir/stable-win-x64-update.json"
+          # Electrobun 2's updater rejects a manifest without schemaVersion/platform/arch/
+          # artifact ("Could not check for updates"); installed 1.x apps read only
+          # identifier/name/channel/hash/version and ignore the rest, so this serves both.
+          [ordered]@{
+            schemaVersion = 1
+            identifier    = $meta.identifier
+            name          = $meta.name
+            channel       = $meta.channel
+            version       = $semver
+            hash          = $meta.hash
+            platform      = 'win'
+            arch          = 'x64'
+            artifact      = @{ file = 'stable-win-x64-AgentDesk.tar.zst' }
+          } | ConvertTo-Json -Compress | Set-Content "$dir/stable-win-x64-update.json"
           # Renamed tarball for Updater.downloadUpdate()
           Copy-Item "$dir/AgentDesk-Setup.tar.zst" "$dir/stable-win-x64-AgentDesk.tar.zst"
 
@@ -438,7 +450,9 @@ jobs:
           # Inject version from git tag so the UI can display it correctly.
           semver="${{ needs.create-release.outputs.tag }}"
           semver="${semver#v}"
-          jq --arg v "$semver" '. + {version: $v}' "$metadata" > "$dir/stable-macos-arm64-update.json"
+          # Electrobun 2's updater also requires schemaVersion/platform/arch/artifact;
+          # 1.x apps ignore the extras.
+          jq --arg v "$semver" '. + {version: $v, schemaVersion: 1, platform: "macos", arch: "arm64", artifact: {file: "stable-macos-arm64-AgentDesk.app.tar.zst"}}' "$metadata" > "$dir/stable-macos-arm64-update.json"
 
           # tar.zst — downloaded by Updater.downloadUpdate()
           tar -cf - -C "$dir" "AgentDesk.app" | zstd --stdout > "$dir/stable-macos-arm64-AgentDesk.app.tar.zst"
@@ -525,7 +539,9 @@ jobs:
           # same shape the macOS/Windows jobs use) with the tag version injected.
           metadata=$(find "$dir" -name "metadata.json" | head -1)
           echo "Metadata: $metadata"
-          jq --arg v "$semver" '. + {version: $v}' "$metadata" > "$dir/stable-linux-x64-update.json"
+          # Electrobun 2's updater also requires schemaVersion/platform/arch/artifact;
+          # 1.x apps ignore the extras.
+          jq --arg v "$semver" '. + {version: $v, schemaVersion: 1, platform: "linux", arch: "x64", artifact: {file: "stable-linux-x64-AgentDesk.tar.zst"}}' "$metadata" > "$dir/stable-linux-x64-update.json"
 
           # Updater tarball — electrobun's canonical runtime bundle, used as-is.
           cp "$runtime_zst" "$dir/stable-linux-x64-AgentDesk.tar.zst"
