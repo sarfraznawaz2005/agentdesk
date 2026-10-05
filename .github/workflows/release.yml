@@ -250,7 +250,7 @@ jobs:
       # icon.ts redoes the same rcedit call as a plain `bun` process instead,
       # where require.resolve works correctly.)
       - name: Build app
-        run: bunx electrobun build --env=stable
+        run: bun scripts/electrobun-retry.ts build --env=stable
 
       - name: Embed icon into installer exe
         shell: pwsh
@@ -279,14 +279,19 @@ jobs:
           $zst  = "$dir/AgentDesk-Setup.tar.zst"
           $work = "build/setup-repack"
           $tar  = "build/setup-repack.tar"
-          $zstd = "node_modules/electrobun/dist-win-x64/zig-zstd.exe"
-          if (-not (Test-Path $zstd)) { Write-Error "zig-zstd.exe not found at $zstd"; exit 1 }
+          $zstd = "build/zig-zstd.exe"
 
           # 1. Extract the payload (top level is <bundleName>/bin, <bundleName>/Resources, …)
           Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $work | Out-Null
           C:\Windows\System32\tar.exe -xf $zst -C $work
           if ($LASTEXITCODE -ne 0) { Write-Error "payload extract failed"; exit 1 }
+
+          # Electrobun 2 no longer puts zig-zstd.exe in node_modules; the payload carries its
+          # own copy. Keep it outside $work — step 2 deletes it from the bundle.
+          $payloadZstd = Get-ChildItem -Path $work -Recurse -Filter zig-zstd.exe | Select-Object -First 1
+          if (-not $payloadZstd) { Write-Error "zig-zstd.exe not found in the payload"; exit 1 }
+          Copy-Item $payloadZstd.FullName $zstd -Force
 
           # 2. Strip the unused binaries wherever they sit under the bundle
           Get-ChildItem -Path $work -Recurse -Include bspatch.exe,zig-zstd.exe | Remove-Item -Force
@@ -320,7 +325,7 @@ jobs:
 
           # 6. Cleanup
           Remove-Item -Recurse -Force $work, $verify -ErrorAction SilentlyContinue
-          Remove-Item -Force $tar -ErrorAction SilentlyContinue
+          Remove-Item -Force $tar, $zstd -ErrorAction SilentlyContinue
 
       # Bundle exe + archive into a single zip so users download one file.
       # Layout mirrors what electrobun's wrapWindowsInstallerInZip produces:
@@ -413,7 +418,7 @@ jobs:
         run: bun run vite build
 
       - name: Build app (Electrobun stable)
-        run: bunx electrobun build --env=stable
+        run: bun scripts/electrobun-retry.ts build --env=stable
 
       - name: Prepare distribution files
         run: |
@@ -482,7 +487,7 @@ jobs:
         run: sudo apt-get install -y zstd
 
       - name: Build app (Electrobun stable)
-        run: bunx electrobun build --env=stable
+        run: bun scripts/electrobun-retry.ts build --env=stable
 
       - name: Prepare distribution files
         run: |
