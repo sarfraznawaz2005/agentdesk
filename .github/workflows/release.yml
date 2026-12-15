@@ -14,6 +14,9 @@ name: Release
 #                    passed
 #   create-release - creates the GitHub Release as a DRAFT
 #   build-*        - the three platform builds upload their assets to the draft
+#   carry-over-*   - platforms=windows only (release-win.bat): copies the macOS
+#                    and Linux files of the current latest release into this
+#                    one instead of building them - see that job
 #   publish        - flips the draft to published, only if all three succeeded
 #   cleanup        - on ANY failure, deletes the draft release in THIS repo.
 #                    release.ps1 deletes its own provenance tag in the PRIVATE
@@ -40,6 +43,14 @@ on:
         required: false
         default: '0'
         type: string
+      platforms:
+        description: 'all = build Windows, macOS and Linux. windows = build Windows only and carry the macOS/Linux files over from the current latest release'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - windows
 
 # The only link between this run and the ci.yml run that approved it is that
 # run's OWN title (its head SHA is a public-repo SHA and says nothing about
@@ -414,6 +425,7 @@ jobs:
   # ── macOS arm64 build (Apple Silicon) ──────────────────────────────────────
   build-macos-arm64:
     needs: create-release
+    if: ${{ inputs.platforms != 'windows' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5.0.0
@@ -482,6 +494,7 @@ jobs:
   # but AgentDesk only calls setApplicationMenu([]) to clear it, so no functional loss.
   build-linux-x64:
     needs: create-release
+    if: ${{ inputs.platforms != 'windows' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5.0.0
@@ -575,12 +588,63 @@ jobs:
             build/stable-linux-x64/stable-linux-x64-AgentDesk.tar.zst
           fail_on_unmatched_files: true
 
+  # ── Windows-only release: carry macOS/Linux over instead of building them ──
+  # The updater fetches {os}-{arch}-update.json from /releases/latest/download,
+  # so a release with no macOS/Linux files would 404 every Mac/Linux update
+  # check from the moment it becomes latest. Copying the previous latest
+  # release's files keeps those users on the version they already have: their
+  # update.json still names that version, so they are offered nothing.
+  carry-over-macos-linux:
+    needs: create-release
+    if: ${{ inputs.platforms == 'windows' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS and Linux files from the current latest release
+        id: prev
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # No tag = the latest PUBLISHED release; this run's own draft is never it.
+          prev=$(gh release view --repo "$REPO" --json tagName -q .tagName)
+          echo "Carrying macOS/Linux files over from $prev"
+          echo "tag=$prev" >> "$GITHUB_OUTPUT"
+          mkdir carry
+          # Same six names build-macos-arm64 / build-linux-x64 upload. A missing
+          # one fails the download, so a release never ships half a platform.
+          for f in AgentDesk-mac-arm64.zip stable-macos-arm64-update.json stable-macos-arm64-AgentDesk.app.tar.zst \
+                   AgentDesk-linux-x64.tar.gz stable-linux-x64-update.json stable-linux-x64-AgentDesk.tar.zst; do
+            gh release download "$prev" --repo "$REPO" --pattern "$f" --dir carry
+          done
+          ls -la carry
+
+      - name: Upload them to this draft
+        uses: softprops/action-gh-release@v3.0.0
+        with:
+          tag_name: ${{ needs.create-release.outputs.tag }}
+          draft: true
+          append_body: true
+          body: |
+
+            **Windows only.** macOS and Linux were not rebuilt in this release - their downloads are still ${{ steps.prev.outputs.tag }}.
+          files: carry/*
+          fail_on_unmatched_files: true
+
   # ── Publish — the only step that makes the release visible to users ────────
-  # Runs only when all three platform builds succeeded, so a release is never
-  # "latest" with one platform's assets missing (which the auto-updater would
-  # otherwise serve as a broken update to that platform).
+  # Runs only when all three platforms' files are on the draft (built, or
+  # carried over on a Windows-only release), so a release is never "latest"
+  # with one platform's assets missing (which the auto-updater would otherwise
+  # serve as a broken update to that platform).
   publish:
-    needs: [create-release, build-windows, build-macos-arm64, build-linux-x64]
+    needs: [create-release, build-windows, build-macos-arm64, build-linux-x64, carry-over-macos-linux]
+    # Explicit, because a skipped dependency (macOS/Linux on a Windows-only
+    # release, the carry-over job on a full one) would otherwise skip this too.
+    if: >-
+      ${{ !cancelled() && needs.build-windows.result == 'success' && (
+            (inputs.platforms == 'windows' && needs.carry-over-macos-linux.result == 'success') ||
+            (inputs.platforms != 'windows' && needs.build-macos-arm64.result == 'success' && needs.build-linux-x64.result == 'success')
+          ) }}
     runs-on: ubuntu-latest
     steps:
       - name: Publish the draft release
@@ -599,7 +663,7 @@ jobs:
   # Deliberately covers guard failures too: a release whose CI was never green
   # should not leave a draft sitting around either.
   cleanup-failed-release:
-    needs: [guard, create-release, build-windows, build-macos-arm64, build-linux-x64, publish]
+    needs: [guard, create-release, build-windows, build-macos-arm64, build-linux-x64, carry-over-macos-linux, publish]
     # cancelled() too: a run stopped half-way leaves exactly the same debris as
     # a failed one — a draft release pointing at an unshipped build.
     if: ${{ failure() || cancelled() }}
